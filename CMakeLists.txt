@@ -10,9 +10,13 @@ find_package(Vulkan REQUIRED)
 find_package(glfw3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
 
-add_executable(StarsNThings src/main.cpp src/sky.cpp)
+find_path(MINIAUDIO_INCLUDE_DIR miniaudio.h REQUIRED)
 
-target_link_libraries(StarsNThings PRIVATE Vulkan::Vulkan glfw glm::glm)
+add_executable(StarsNThings src/main.cpp src/sky.cpp src/chime.cpp)
+
+target_include_directories(StarsNThings SYSTEM PRIVATE "${MINIAUDIO_INCLUDE_DIR}")
+# miniaudio loads the system audio library at run time, hence CMAKE_DL_LIBS.
+target_link_libraries(StarsNThings PRIVATE Vulkan::Vulkan glfw glm::glm ${CMAKE_DL_LIBS})
 
 target_compile_definitions(StarsNThings PRIVATE
     VULKAN_HPP_NO_STRUCT_CONSTRUCTORS               # allow designated initializers
@@ -30,7 +34,8 @@ add_custom_command(
             -matrix-layout-column-major -fvk-use-entrypoint-name
             -entry vertMain -entry fragMain
             -entry groundVert -entry groundFrag
-            -entry compassVert -entry compassFrag -o "${SHADER_OUTPUT}"
+            -entry compassVert -entry compassFrag
+            -entry highlightVert -entry highlightFrag -o "${SHADER_OUTPUT}"
     DEPENDS "${SHADER_SOURCE}"
     COMMENT "Compiling shaders.slang"
     VERBATIM

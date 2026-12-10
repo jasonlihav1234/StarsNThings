@@ -11,6 +11,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include "chime.hpp"
 #include "sky.hpp"
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -34,6 +36,10 @@ namespace
   constexpr uint32_t kWindowWidth = 1280;
   constexpr uint32_t kWindowHeight = 720;
   constexpr uint32_t kFramesInFlight = 2;
+
+  // Stars can be selected once the vertical field of view is this narrow (degrees).
+  constexpr float kSelectFieldOfView = 40.0f;
+  constexpr float kPickRadius = 14.0f; // how close the cursor must be, in pixels
 
   constexpr std::array kValidationLayers = {"VK_LAYER_KHRONOS_validation"};
   constexpr std::array kDeviceExtensions = {vk::KHRSwapchainExtensionName};
@@ -51,7 +57,8 @@ namespace
     glm::mat4 clipFromHorizontal;
     glm::mat4 horizontalFromClip; // used to find where the ground is
     glm::vec4 compass;            // center x, center y, radius (pixels), heading (radians)
-    glm::vec4 screen;             // width and height in pixels; z and w unused
+    glm::vec4 screen;             // width and height in pixels; z = time in seconds
+    glm::vec4 highlight;          // center x, center y, ring radius (0 = no star)
   };
 
   // The buffer is declared after its memory so that it is destroyed first.
@@ -96,6 +103,9 @@ namespace
     float lookAltitude = 30.0f;
     float fieldOfView = 75.0f; // vertical
 
+    Chime chime;
+    bool clickPending = false;
+
     // Members are destroyed in reverse order of declaration, so each object
     // must be declared after everything it depends on.
     GLFWwindow *window = nullptr;
@@ -121,6 +131,7 @@ namespace
     vk::raii::Pipeline starPipeline = nullptr;
     vk::raii::Pipeline groundPipeline = nullptr;
     vk::raii::Pipeline compassPipeline = nullptr;
+    vk::raii::Pipeline highlightPipeline = nullptr;
 
     Buffer vertexBuffer;
     std::vector<Buffer> uniformBuffers; // one per frame in flight
@@ -157,6 +168,12 @@ namespace
       glfwSetWindowUserPointer(window, this);
       glfwSetFramebufferSizeCallback(window, [](GLFWwindow *w, int, int)
                                      { static_cast<Application *>(glfwGetWindowUserPointer(w))->framebufferResized = true; });
+      glfwSetMouseButtonCallback(window, [](GLFWwindow *w, int button, int action, int)
+                                 {
+                                   if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS)
+                                   {
+                                     static_cast<Application *>(glfwGetWindowUserPointer(w))->clickPending = true;
+                                   } });
     }
 
     // ---- Vulkan setup ------------------------------------------------------
@@ -588,6 +605,10 @@ namespace
                                     vk::PrimitiveTopology::ePointList, vk::BlendFactor::eOne,
                                     vk::BlendFactor::eOne);
 
+      highlightPipeline = createPipeline(shader, "highlightVert", "highlightFrag", {},
+                                         vk::PrimitiveTopology::eTriangleList,
+                                         vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha);
+
       // The ground and compass generate their own vertices and paint over the sky.
       groundPipeline = createPipeline(shader, "groundVert", "groundFrag", {},
                                       vk::PrimitiveTopology::eTriangleList,
@@ -783,7 +804,97 @@ namespace
       }
     }
 
-    void updateUniformBuffer() const
+    // ---- Star selection ----------------------------------------------------
+
+    // The cursor position in framebuffer pixels, if it is over the window.
+    std::optional<glm::vec2> cursorPixels() const
+    {
+      int width = 0;
+      int height = 0;
+      glfwGetWindowSize(window, &width, &height);
+      if (!glfwGetWindowAttrib(window, GLFW_HOVERED) || width == 0 || height == 0)
+      {
+        return std::nullopt;
+      }
+
+      double x = 0;
+      double y = 0;
+      glfwGetCursorPos(window, &x, &y);
+      // Window and framebuffer sizes differ on scaled (HiDPI) displays.
+      return glm::vec2(x * swapchainExtent.width / width, y * swapchainExtent.height / height);
+    }
+
+    struct PickedStar
+    {
+      const StarVertex *star;
+      glm::vec2 position; // framebuffer pixels
+    };
+
+    // Finds the visible star closest to the cursor, using the same transforms
+    // as the vertex shader.
+    std::optional<PickedStar> pickStar(const CameraUniform &uniform) const
+    {
+      const std::optional<glm::vec2> cursor = cursorPixels();
+      if (fieldOfView > kSelectFieldOfView || !cursor)
+      {
+        return std::nullopt;
+      }
+      // The compass covers the stars behind it.
+      if (glm::distance(*cursor, glm::vec2(uniform.compass.x, uniform.compass.y)) < uniform.compass.z)
+      {
+        return std::nullopt;
+      }
+
+      std::optional<PickedStar> best;
+      float bestDistance = kPickRadius;
+      for (const StarVertex &star : stars)
+      {
+        const glm::vec4 local = uniform.horizontalFromEquatorial * glm::vec4(star.direction, 1.0f);
+        const glm::vec4 clip = uniform.clipFromHorizontal * local;
+        if (local.z < 0.0f || clip.w <= 0.0f)
+        {
+          continue; // below the horizon or behind the viewer
+        }
+
+        const glm::vec2 position = (glm::vec2(clip) / clip.w * 0.5f + 0.5f) *
+                                   glm::vec2(uniform.screen);
+        const float distance = glm::distance(*cursor, position);
+        if (distance < bestDistance)
+        {
+          bestDistance = distance;
+          best = PickedStar{&star, position};
+        }
+      }
+      return best;
+    }
+
+    // Brighter stars ring lower. Notes come from a pentatonic scale, so any
+    // sequence of clicks sounds pleasant.
+    static float starPitch(const StarVertex &star)
+    {
+      constexpr std::array semitones = {0, 2, 4, 7, 9};
+      const int step = std::clamp(static_cast<int>((star.magnitude + 1.5f) * 1.5f), 0, 14);
+      const int note = 12 * (step / 5) + semitones[step % 5];
+      return 261.63f * std::pow(2.0f, static_cast<float>(note) / 12.0f); // from middle C
+    }
+
+    // Sets the highlight ring and handles a click on the highlighted star.
+    void updateSelection(CameraUniform &uniform)
+    {
+      if (const std::optional<PickedStar> picked = pickStar(uniform))
+      {
+        uniform.highlight = {picked->position.x, picked->position.y, 18.0f, 0.0f};
+        if (clickPending)
+        {
+          chime.play(starPitch(*picked->star));
+        }
+      }
+      clickPending = false;
+    }
+
+    // ---- Per-frame camera --------------------------------------------------
+
+    void updateUniformBuffer()
     {
       const float azimuth = glm::radians(lookAzimuth);
       const float altitude = glm::radians(lookAltitude);
@@ -805,14 +916,16 @@ namespace
       const float radius = std::max(48.0f, 0.1f * std::min(width, height));
       const float margin = 0.25f * radius;
 
-      const CameraUniform uniform{
+      CameraUniform uniform{
           .horizontalFromEquatorial = horizontalFromEquatorial(
               location.latitude, location.longitude, julianDate(std::chrono::system_clock::now())),
           .clipFromHorizontal = clipFromHorizontal,
           .horizontalFromClip = glm::inverse(clipFromHorizontal),
           .compass = {width - radius - margin, radius + margin, radius, azimuth},
-          .screen = {width, height, 0.0f, 0.0f},
+          .screen = {width, height, static_cast<float>(glfwGetTime()), 0.0f},
+          .highlight = {0.0f, 0.0f, 0.0f, 0.0f},
       };
+      updateSelection(uniform);
       std::memcpy(uniformMapped[currentFrame], &uniform, sizeof(uniform));
     }
 
@@ -945,7 +1058,7 @@ namespace
       cmd.end();
     }
 
-    // Draw order matters: the ground covers the stars, the compass covers both.
+    // Draw order matters: each of these paints over the ones before it.
     void drawScene(const vk::raii::CommandBuffer &cmd) const
     {
       cmd.setViewport(0, vk::Viewport{
@@ -959,6 +1072,7 @@ namespace
 
       drawStars(cmd);
       drawGround(cmd);
+      drawHighlight(cmd);
       drawCompass(cmd);
     }
 
@@ -973,6 +1087,12 @@ namespace
     {
       cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *groundPipeline);
       cmd.draw(3, 1, 0, 0); // one triangle covering the screen
+    }
+
+    void drawHighlight(const vk::raii::CommandBuffer &cmd) const
+    {
+      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *highlightPipeline);
+      cmd.draw(6, 1, 0, 0); // the shader hides it when no star is picked
     }
 
     void drawCompass(const vk::raii::CommandBuffer &cmd) const

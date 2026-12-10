@@ -1,4 +1,5 @@
-// Stars (one point sprite each), the ground below the horizon, and a compass.
+// Stars (one point sprite each), the ground below the horizon, a ring around
+// the selected star, and a compass.
 
 struct Camera
 {
@@ -6,7 +7,8 @@ struct Camera
     float4x4 clipFromHorizontal;       // changes with where you look
     float4x4 horizontalFromClip;       // inverse of the above
     float4 compass;                    // center x, center y, radius (pixels), heading (radians)
-    float4 screen;                     // width and height in pixels
+    float4 screen;                     // width and height in pixels; z = time in seconds
+    float4 highlight;                  // center x, center y, ring radius (0 = no star)
 };
 
 [[vk::binding(0, 0)]]
@@ -90,6 +92,14 @@ float4 groundFrag(GroundOutput input) : SV_Target
     return float4(color, coverage);
 }
 
+// ---- Overlay helpers -------------------------------------------------------
+
+// Two triangles forming a square.
+static const float2 quadCorners[6] = {
+    float2(-1, -1), float2(1, -1), float2(1, 1),
+    float2(-1, -1), float2(1, 1), float2(-1, 1),
+};
+
 // ---- Compass ---------------------------------------------------------------
 
 struct CompassOutput
@@ -101,13 +111,8 @@ struct CompassOutput
 [shader("vertex")]
 CompassOutput compassVert(uint index : SV_VulkanVertexID)
 {
-    static const float2 corners[6] = {
-        float2(-1, -1), float2(1, -1), float2(1, 1),
-        float2(-1, -1), float2(1, 1), float2(-1, 1),
-    };
-
     CompassOutput output;
-    output.local = corners[index];
+    output.local = quadCorners[index];
     float2 pixel = camera.compass.xy + output.local * camera.compass.z;
     output.position = float4(pixel / camera.screen.xy * 2.0 - 1.0, 0.0, 1.0);
     return output;
@@ -189,6 +194,49 @@ float4 compassFrag(CompassOutput input) : SV_Target
         float distance = letterDistance(letter, p - center, float2(0.09, 0.13)) - 0.028;
         paint(result, color, distance, pixel);
     }
+
+    return result;
+}
+
+// ---- Selected star ---------------------------------------------------------
+
+struct HighlightOutput
+{
+    float4 position : SV_Position;
+    float2 offset; // pixels from the star
+};
+
+[shader("vertex")]
+HighlightOutput highlightVert(uint index : SV_VulkanVertexID)
+{
+    // Room for the ring and its ticks. Collapses to nothing if no star is picked.
+    float halfSize = camera.highlight.z * 2.0;
+
+    HighlightOutput output;
+    output.offset = quadCorners[index] * halfSize;
+    float2 pixel = camera.highlight.xy + output.offset;
+    output.position = float4(pixel / camera.screen.xy * 2.0 - 1.0, 0.0, 1.0);
+    return output;
+}
+
+[shader("fragment")]
+float4 highlightFrag(HighlightOutput input) : SV_Target
+{
+    float2 p = input.offset;
+    float distance = length(p);
+    float radius = camera.highlight.z + 2.0 * sin(camera.screen.z * 5.0); // pulses
+    float3 gold = float3(1.0, 0.65, 0.1);
+
+    // Soft glow and bright core over the star itself.
+    float glow = exp(-distance * distance / 40.0);
+    float4 result = float4(float3(1.0, 0.85, 0.5), 0.8 * glow);
+
+    // Ring with four ticks pointing inward at the star.
+    paint(result, gold, abs(distance - radius) - 1.2, 1.0);
+    float2 q = abs(p);
+    float tick = segment(float2(max(q.x, q.y), min(q.x, q.y)),
+                         float2(radius + 4.0, 0.0), float2(radius + 12.0, 0.0));
+    paint(result, gold, tick - 1.2, 1.0);
 
     return result;
 }
