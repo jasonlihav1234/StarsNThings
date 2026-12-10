@@ -28,7 +28,9 @@ add_custom_command(
     COMMAND "${SLANGC}" "${SHADER_SOURCE}"
             -target spirv -profile spirv_1_4 -emit-spirv-directly
             -matrix-layout-column-major -fvk-use-entrypoint-name
-            -entry vertMain -entry fragMain -o "${SHADER_OUTPUT}"
+            -entry vertMain -entry fragMain
+            -entry groundVert -entry groundFrag
+            -entry compassVert -entry compassFrag -o "${SHADER_OUTPUT}"
     DEPENDS "${SHADER_SOURCE}"
     COMMENT "Compiling shaders.slang"
     VERBATIM

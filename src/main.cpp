@@ -49,6 +49,9 @@ namespace
   {
     glm::mat4 horizontalFromEquatorial;
     glm::mat4 clipFromHorizontal;
+    glm::mat4 horizontalFromClip; // used to find where the ground is
+    glm::vec4 compass;            // center x, center y, radius (pixels), heading (radians)
+    glm::vec4 screen;             // width and height in pixels; z and w unused
   };
 
   // The buffer is declared after its memory so that it is destroyed first.
@@ -115,7 +118,9 @@ namespace
 
     vk::raii::DescriptorSetLayout descriptorSetLayout = nullptr;
     vk::raii::PipelineLayout pipelineLayout = nullptr;
-    vk::raii::Pipeline pipeline = nullptr;
+    vk::raii::Pipeline starPipeline = nullptr;
+    vk::raii::Pipeline groundPipeline = nullptr;
+    vk::raii::Pipeline compassPipeline = nullptr;
 
     Buffer vertexBuffer;
     std::vector<Buffer> uniformBuffers; // one per frame in flight
@@ -166,7 +171,8 @@ namespace
       createSwapchain();
       createImageViews();
       createDescriptorSetLayout();
-      createGraphicsPipeline();
+      createPipelineLayout();
+      createPipelines();
       createCommandPool();
       createVertexBuffer();
       createUniformBuffers();
@@ -524,7 +530,7 @@ namespace
           .binding = 0,
           .descriptorType = vk::DescriptorType::eUniformBuffer,
           .descriptorCount = 1,
-          .stageFlags = vk::ShaderStageFlagBits::eVertex,
+          .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
       };
       descriptorSetLayout = device.createDescriptorSetLayout({
           .bindingCount = 1,
@@ -548,15 +554,17 @@ namespace
       return device.createShaderModule({.codeSize = size, .pCode = code.data()});
     }
 
-    void createGraphicsPipeline()
+    void createPipelineLayout()
+    {
+      pipelineLayout = device.createPipelineLayout({
+          .setLayoutCount = 1,
+          .pSetLayouts = &*descriptorSetLayout,
+      });
+    }
+
+    void createPipelines()
     {
       const vk::raii::ShaderModule shader = loadShaderModule(SHADER_PATH);
-      const std::array stages = {
-          vk::PipelineShaderStageCreateInfo{
-              .stage = vk::ShaderStageFlagBits::eVertex, .module = *shader, .pName = "vertMain"},
-          vk::PipelineShaderStageCreateInfo{
-              .stage = vk::ShaderStageFlagBits::eFragment, .module = *shader, .pName = "fragMain"},
-      };
 
       const vk::VertexInputBindingDescription binding{
           .binding = 0,
@@ -575,9 +583,35 @@ namespace
           .pVertexAttributeDescriptions = attributes.data(),
       };
 
-      const vk::PipelineInputAssemblyStateCreateInfo inputAssembly{
-          .topology = vk::PrimitiveTopology::ePointList,
+      // Additive blending: overlapping stars add their light together.
+      starPipeline = createPipeline(shader, "vertMain", "fragMain", vertexInput,
+                                    vk::PrimitiveTopology::ePointList, vk::BlendFactor::eOne,
+                                    vk::BlendFactor::eOne);
+
+      // The ground and compass generate their own vertices and paint over the sky.
+      groundPipeline = createPipeline(shader, "groundVert", "groundFrag", {},
+                                      vk::PrimitiveTopology::eTriangleList,
+                                      vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha);
+      compassPipeline = createPipeline(shader, "compassVert", "compassFrag", {},
+                                       vk::PrimitiveTopology::eTriangleList,
+                                       vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha);
+    }
+
+    vk::raii::Pipeline createPipeline(const vk::raii::ShaderModule &shader,
+                                      const char *vertexEntry, const char *fragmentEntry,
+                                      const vk::PipelineVertexInputStateCreateInfo &vertexInput,
+                                      vk::PrimitiveTopology topology,
+                                      vk::BlendFactor sourceFactor,
+                                      vk::BlendFactor destinationFactor) const
+    {
+      const std::array stages = {
+          vk::PipelineShaderStageCreateInfo{
+              .stage = vk::ShaderStageFlagBits::eVertex, .module = *shader, .pName = vertexEntry},
+          vk::PipelineShaderStageCreateInfo{
+              .stage = vk::ShaderStageFlagBits::eFragment, .module = *shader, .pName = fragmentEntry},
       };
+
+      const vk::PipelineInputAssemblyStateCreateInfo inputAssembly{.topology = topology};
       const vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1, .scissorCount = 1};
       const vk::PipelineRasterizationStateCreateInfo rasterization{
           .polygonMode = vk::PolygonMode::eFill,
@@ -588,11 +622,10 @@ namespace
           .rasterizationSamples = vk::SampleCountFlagBits::e1,
       };
 
-      // Additive blending: overlapping stars add their light together.
       const vk::PipelineColorBlendAttachmentState blendAttachment{
           .blendEnable = vk::True,
-          .srcColorBlendFactor = vk::BlendFactor::eOne,
-          .dstColorBlendFactor = vk::BlendFactor::eOne,
+          .srcColorBlendFactor = sourceFactor,
+          .dstColorBlendFactor = destinationFactor,
           .colorBlendOp = vk::BlendOp::eAdd,
           .srcAlphaBlendFactor = vk::BlendFactor::eOne,
           .dstAlphaBlendFactor = vk::BlendFactor::eZero,
@@ -610,11 +643,6 @@ namespace
           .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()),
           .pDynamicStates = dynamicStates.data(),
       };
-
-      pipelineLayout = device.createPipelineLayout({
-          .setLayoutCount = 1,
-          .pSetLayouts = &*descriptorSetLayout,
-      });
 
       const vk::StructureChain<vk::GraphicsPipelineCreateInfo, vk::PipelineRenderingCreateInfo> chain{
           {
@@ -634,7 +662,7 @@ namespace
               .pColorAttachmentFormats = &swapchainFormat.format,
           },
       };
-      pipeline = device.createGraphicsPipeline(nullptr, chain.get<vk::GraphicsPipelineCreateInfo>());
+      return device.createGraphicsPipeline(nullptr, chain.get<vk::GraphicsPipelineCreateInfo>());
     }
 
     // ---- Buffers and descriptors -------------------------------------------
@@ -768,11 +796,22 @@ namespace
       glm::mat4 projection = glm::perspective(glm::radians(fieldOfView), aspect, 0.1f, 10.0f);
       projection[1][1] *= -1.0f; // Vulkan's Y axis points down
 
+      const glm::mat4 clipFromHorizontal =
+          projection * glm::lookAt(glm::vec3(0.0f), forward, glm::vec3(0.0f, 0.0f, 1.0f));
+
+      // The compass sits in the top-right corner and scales with the window.
+      const float width = static_cast<float>(swapchainExtent.width);
+      const float height = static_cast<float>(swapchainExtent.height);
+      const float radius = std::max(48.0f, 0.1f * std::min(width, height));
+      const float margin = 0.25f * radius;
+
       const CameraUniform uniform{
           .horizontalFromEquatorial = horizontalFromEquatorial(
               location.latitude, location.longitude, julianDate(std::chrono::system_clock::now())),
-          .clipFromHorizontal =
-              projection * glm::lookAt(glm::vec3(0.0f), forward, glm::vec3(0.0f, 0.0f, 1.0f)),
+          .clipFromHorizontal = clipFromHorizontal,
+          .horizontalFromClip = glm::inverse(clipFromHorizontal),
+          .compass = {width - radius - margin, radius + margin, radius, azimuth},
+          .screen = {width, height, 0.0f, 0.0f},
       };
       std::memcpy(uniformMapped[currentFrame], &uniform, sizeof(uniform));
     }
@@ -894,7 +933,7 @@ namespace
           .colorAttachmentCount = 1,
           .pColorAttachments = &colorAttachment,
       });
-      drawStars(cmd);
+      drawScene(cmd);
       cmd.endRendering();
 
       transitionImage(cmd, swapchainImages[imageIndex],
@@ -906,19 +945,40 @@ namespace
       cmd.end();
     }
 
-    void drawStars(const vk::raii::CommandBuffer &cmd) const
+    // Draw order matters: the ground covers the stars, the compass covers both.
+    void drawScene(const vk::raii::CommandBuffer &cmd) const
     {
-      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
       cmd.setViewport(0, vk::Viewport{
                              .width = static_cast<float>(swapchainExtent.width),
                              .height = static_cast<float>(swapchainExtent.height),
                              .maxDepth = 1.0f,
                          });
       cmd.setScissor(0, vk::Rect2D{.extent = swapchainExtent});
-      cmd.bindVertexBuffers(0, *vertexBuffer.handle, vk::DeviceSize{0});
       cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0,
                              *descriptorSets[currentFrame], nullptr);
+
+      drawStars(cmd);
+      drawGround(cmd);
+      drawCompass(cmd);
+    }
+
+    void drawStars(const vk::raii::CommandBuffer &cmd) const
+    {
+      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *starPipeline);
+      cmd.bindVertexBuffers(0, *vertexBuffer.handle, vk::DeviceSize{0});
       cmd.draw(static_cast<uint32_t>(stars.size()), 1, 0, 0);
+    }
+
+    void drawGround(const vk::raii::CommandBuffer &cmd) const
+    {
+      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *groundPipeline);
+      cmd.draw(3, 1, 0, 0); // one triangle covering the screen
+    }
+
+    void drawCompass(const vk::raii::CommandBuffer &cmd) const
+    {
+      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *compassPipeline);
+      cmd.draw(6, 1, 0, 0); // a square around the dial
     }
 
     static void transitionImage(const vk::raii::CommandBuffer &cmd, vk::Image image,
