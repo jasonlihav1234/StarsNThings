@@ -30,15 +30,24 @@
 #include <string>
 #include <vector>
 
+/** Shaders
+ * - like small programs that are run on the GPU
+ * - vertex shader = transform 3D coordinate into screen sapce position for each vertex
+ * - fragment (pixel) shader = compute final colour per pixel using textures, lighting math, and uniforms (shared draw constants)
+ * - geometry and tessellation shader = adjust or generate triangles on the fly inside pipeline
+ * - mesh and ray tracing shaders = replace legacy geometry shaders with task/mesh shaders or trace rays for reflections, shadows anad global illums
+ * - compute shaders = run general parallel math (simulations, matrix ops, ML kernels) outside classic triangle pipeline
+ */
+
 namespace
 {
 
-  constexpr uint32_t kWindowWidth = 1280;
-  constexpr uint32_t kWindowHeight = 720;
+  constexpr uint32_t kWindowWidth = 1920;
+  constexpr uint32_t kWindowHeight = 1080;
   constexpr uint32_t kFramesInFlight = 2;
 
   // Stars can be selected once the vertical field of view is this narrow (degrees).
-  constexpr float kSelectFieldOfView = 40.0f;
+  constexpr float kSelectFieldOfView = 50.0f;
   constexpr float kPickRadius = 14.0f; // how close the cursor must be, in pixels
 
   constexpr std::array kValidationLayers = {"VK_LAYER_KHRONOS_validation"};
@@ -51,14 +60,20 @@ namespace
 #endif
 
   // Matches the Camera struct in shaders.slang.
+  // data that CPU sends to GPU every frame, shaders know where camera is and how to draw sky
+  // GPU cannot read C++ vars, need to copy blocks of bytes into uniform buffer
+  // shader will have own struct with same fields in same order
+  // glm::vec4 = float4 = x, y, z, w
+  // 4x4 matrix multiplcation allows conversion of point from one coordinate system to another
+  // rotating, moving, and projection become same operation (matrix * point)
   struct CameraUniform
   {
-    glm::mat4 horizontalFromEquatorial;
-    glm::mat4 clipFromHorizontal;
-    glm::mat4 horizontalFromClip; // used to find where the ground is
-    glm::vec4 compass;            // center x, center y, radius (pixels), heading (radians)
-    glm::vec4 screen;             // width and height in pixels; z = time in seconds
-    glm::vec4 highlight;          // center x, center y, ring radius (0 = no star)
+    glm::mat4 horizontalFromEquatorial; // convert star position from equatotiral (fixed to star, using RA and declination) to horizontal frame (relative to observer)
+    glm::mat4 clipFromHorizontal;       // camera projection, takes directions in observer's frame and maps them to clip space, coordinates the GPU uses to determine where something lands on the screen (fov, aspect ratio)
+    glm::mat4 horizontalFromClip;       // used to find where the ground is, inverse of above. if dir below horizon, pixel is in ground not sky
+    glm::vec4 compass;                  // center x, center y, radius (pixels), heading (radians) -> position and size of on-screen compass, plus way you're facing
+    glm::vec4 screen;                   // width and height in pixels; z = time in seconds -> window size, shader can convert between pixels and clip space
+    glm::vec4 highlight;                // center x, center y, ring radius (0 = no star) -> drawing a ring around a selected star
   };
 
   // The buffer is declared after its memory so that it is destroyed first.
@@ -400,17 +415,17 @@ namespace
       const vk::StructureChain<vk::DeviceCreateInfo, vk::PhysicalDeviceFeatures2,
                                vk::PhysicalDeviceVulkan13Features>
           chain{
-          {
-              .queueCreateInfoCount = 1,
-              .pQueueCreateInfos = &queueInfo,
-              .enabledExtensionCount = static_cast<uint32_t>(kDeviceExtensions.size()),
-              .ppEnabledExtensionNames = kDeviceExtensions.data(),
-          },
-          {.features = {.largePoints = vk::True}},
-          {
-              .synchronization2 = vk::True,
-              .dynamicRendering = vk::True,
-          },
+              {
+                  .queueCreateInfoCount = 1,
+                  .pQueueCreateInfos = &queueInfo,
+                  .enabledExtensionCount = static_cast<uint32_t>(kDeviceExtensions.size()),
+                  .ppEnabledExtensionNames = kDeviceExtensions.data(),
+              },
+              {.features = {.largePoints = vk::True}},
+              {
+                  .synchronization2 = vk::True,
+                  .dynamicRendering = vk::True,
+              },
       };
 
       device = vk::raii::Device(physicalDevice, chain.get<vk::DeviceCreateInfo>());

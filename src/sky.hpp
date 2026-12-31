@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-// One star as it is stored in the vertex buffer.
+// One star as it is stored in the vertex buffer (buffer that GPU uses that stores vertex data for geometry).
 struct StarVertex
 {
   glm::vec3 direction; // unit vector in equatorial coordinates (J2000)
